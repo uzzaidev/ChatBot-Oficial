@@ -147,6 +147,12 @@ export type UzzopsRouteDecision =
       mimeType: string;
       filename: string | null;
       caption: string;
+      /**
+       * Audio for the Hermes (07/12/2026): transcribed HERE and sent as a .md
+       * attachment (the Hermes reads text, not sound). Forwarded voice notes
+       * and audio files sent as documents.
+       */
+      transcribe?: boolean;
     };
 
 export interface UzzopsRouteInput {
@@ -157,10 +163,12 @@ export interface UzzopsRouteInput {
   interactiveType?: "button_reply" | "list_reply";
   interactiveResponseId?: string;
   mediaId?: string;
-  /** Image/document only: what Meta says the file is. */
+  /** Media only: what Meta says the file is. */
   mimeType?: string;
   /** Document only (images come without a name). */
   filename?: string;
+  /** Forwarded by the member (Meta context.forwarded). */
+  forwarded?: boolean;
   env?: UzzopsBridgeEnv;
 }
 
@@ -180,18 +188,32 @@ export const decideUzzopsRoute = (
     return { action: "forward_button", buttonId: input.interactiveResponseId };
   }
 
+  const mimeType = (input.mimeType ?? "").trim().toLowerCase();
+
+  // The member's OWN voice note is a message to the Copiloto (as before).
+  // A FORWARDED one (e.g. a client's audio) is material for the Hermes.
   if (input.type === "audio" && input.mediaId) {
-    return { action: "forward_audio", mediaId: input.mediaId };
+    if (!input.forwarded) return { action: "forward_audio", mediaId: input.mediaId };
+    return {
+      action: "forward_media",
+      mediaId: input.mediaId,
+      mimeType: mimeType || "audio/ogg",
+      filename: null,
+      caption: "",
+      transcribe: true,
+    };
   }
 
   // Photo or document for the Hermes. UzzOPS decides whether to keep it.
+  // An audio FILE sent as a document is transcribed like a forwarded voice note.
   if ((input.type === "image" || input.type === "document") && input.mediaId) {
     return {
       action: "forward_media",
       mediaId: input.mediaId,
-      mimeType: (input.mimeType ?? "").trim() || "application/octet-stream",
+      mimeType: mimeType || "application/octet-stream",
       filename: input.filename?.trim() || null,
       caption: (input.content ?? "").trim(),
+      ...(input.type === "document" && mimeType.startsWith("audio/") ? { transcribe: true } : {}),
     };
   }
 
@@ -432,6 +454,99 @@ const defaultMediaDownloader: MediaDownloader = async ({ mediaId, config }) => {
 // message, so we still ask (it answers) but never upload past this.
 export const UZZOPS_MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 
+// Whisper takes up to 25 MB per file.
+export const UZZOPS_MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+export const UZZOPS_AUDIO_TOO_BIG_TEXT =
+  "Esse áudio tem mais de 25 MB e não consigo transcrever. Mande em partes menores.";
+
+/** Transcribes an audio FILE (forwarded voice note or audio document) for the Hermes. */
+export type AudioFileTranscriber = (params: {
+  bytes: Buffer;
+  mimeType: string;
+  filename: string;
+  phone: string;
+  config: ClientConfig;
+}) => Promise<string>;
+
+const defaultAudioFileTranscriber: AudioFileTranscriber = async ({ bytes, mimeType, filename, phone, config }) => {
+  const { transcribeAudio } = await import("./openai");
+  const result = await transcribeAudio(bytes, config.apiKeys.openaiApiKey, config.id, phone, undefined, {
+    name: filename,
+    type: mimeType.split(";")[0].trim() || "audio/ogg",
+  });
+  try {
+    const { logWhisperUsage } = await import("./usageTracking");
+    await logWhisperUsage(config.id, undefined, phone, result.durationSeconds || 0, result.usage.total_tokens);
+  } catch {
+    // usage tracking is best-effort
+  }
+  return result.text;
+};
+
+const AUDIO_EXTENSIONS: Record<string, string> = {
+  "audio/ogg": ".ogg",
+  "audio/opus": ".ogg",
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/mp4": ".m4a",
+  "audio/m4a": ".m4a",
+  "audio/x-m4a": ".m4a",
+  "audio/aac": ".aac",
+  "audio/wav": ".wav",
+  "audio/x-wav": ".wav",
+  "audio/webm": ".webm",
+  "audio/amr": ".amr",
+};
+
+/** Name Whisper needs (extension = format) and the .md name the Hermes sees. */
+export const audioNames = (
+  mimeType: string,
+  filename: string | null,
+  now: Date = new Date(),
+): { whisperName: string; mdName: string } => {
+  const base = mimeType.split(";")[0].trim().toLowerCase();
+  const ext = AUDIO_EXTENSIONS[base] ?? ".ogg";
+  if (filename) {
+    const semExt = filename.replace(/\.[a-z0-9]{1,5}$/i, "");
+    const temExt = /\.[a-z0-9]{1,5}$/i.test(filename);
+    return { whisperName: temExt ? filename : `${filename}${ext}`, mdName: `${semExt}-transcricao.md` };
+  }
+  const hora = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  })
+    .format(now)
+    .replace(/:/g, "");
+  return { whisperName: `audio${ext}`, mdName: `transcricao-audio-${hora}.md` };
+};
+
+/** The .md the Hermes reads: what it is, that it is automatic, then the text. */
+export const transcriptMarkdown = (p: {
+  text: string;
+  filename: string | null;
+  now?: Date;
+}): string => {
+  const quando = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo",
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(p.now ?? new Date());
+  return [
+    "# Transcrição de áudio (automática)",
+    "",
+    `- Recebido pelo WhatsApp em ${quando}${p.filename ? `, arquivo: ${p.filename}` : " (áudio encaminhado)"}.`,
+    "- Transcrição automática (Whisper): nomes, números e termos técnicos podem ter erro. Na dúvida, diga que é preciso confirmar.",
+    "",
+    "---",
+    "",
+    p.text.trim(),
+    "",
+  ].join("\n");
+};
+
 export type UzzopsRouteOutcome =
   | "replied"
   | "noop"
@@ -479,6 +594,7 @@ export const routeMessageToUzzops = async (params: {
   senders?: UzzopsSenders;
   transcribe?: AudioTranscriber;
   download?: MediaDownloader;
+  transcribeFile?: AudioFileTranscriber;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<RouteUzzopsResult> => {
@@ -511,6 +627,7 @@ export const routeMessageToUzzops = async (params: {
       senders,
       sendFallback,
       download: params.download ?? defaultMediaDownloader,
+      transcribeFile: params.transcribeFile ?? defaultAudioFileTranscriber,
       fetchImpl: params.fetchImpl,
       timeoutMs: params.timeoutMs,
     });
@@ -615,6 +732,7 @@ const forwardMediaToUzzops = async (p: {
   senders: UzzopsSenders;
   sendFallback: (text: string) => Promise<void>;
   download: MediaDownloader;
+  transcribeFile: AudioFileTranscriber;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<RouteUzzopsResult> => {
@@ -651,10 +769,36 @@ const forwardMediaToUzzops = async (p: {
     return failed("media download failed");
   }
 
+  // Audio: the Hermes gets the TRANSCRIPT as a .md (it reads text, not sound).
+  let nome = decision.filename;
+  let mime = decision.mimeType;
+  if (decision.transcribe) {
+    if (bytes.length > UZZOPS_MAX_AUDIO_BYTES) {
+      await sendFallback(UZZOPS_AUDIO_TOO_BIG_TEXT);
+      return { ok: false, outcome: "media_failed" };
+    }
+    const names = audioNames(decision.mimeType, decision.filename);
+    let text: string;
+    try {
+      text = await p.transcribeFile({ bytes, mimeType: decision.mimeType, filename: names.whisperName, phone, config });
+    } catch {
+      errorSafe("audio file transcription failed", undefined, LOG_CONTEXT);
+      await sendFallback(UZZOPS_AUDIO_FAILED_TEXT);
+      return { ok: false, outcome: "audio_failed" };
+    }
+    if (!text.trim()) {
+      await sendFallback(UZZOPS_AUDIO_FAILED_TEXT);
+      return { ok: false, outcome: "audio_failed" };
+    }
+    bytes = Buffer.from(transcriptMarkdown({ text, filename: decision.filename }), "utf8");
+    nome = names.mdName;
+    mime = "text/markdown";
+  }
+
   // 1. Ask where to put it (UzzOPS may answer with a refusal message instead).
   const ask = await postSignedJson({
     url: uzzopsSubUrl(env, "/anexo"),
-    body: { from, message_id: messageId, nome: decision.filename, mime: decision.mimeType, tamanho: bytes.length },
+    body: { from, message_id: messageId, nome, mime, tamanho: bytes.length },
     env,
     fetchImpl,
     timeoutMs: p.timeoutMs,
@@ -680,7 +824,7 @@ const forwardMediaToUzzops = async (p: {
   try {
     const put = await fetchImpl(upload.upload_url, {
       method: "PUT",
-      headers: { "content-type": decision.mimeType },
+      headers: { "content-type": mime },
       body: new Uint8Array(bytes),
       signal: AbortSignal.timeout(p.timeoutMs ?? UZZOPS_TIMEOUT_MS),
     });

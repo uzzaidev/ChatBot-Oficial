@@ -127,6 +127,14 @@ export const parseMessage = (
       };
     }
 
+    // ↪️ Forwarded message (Meta sets context.forwarded / frequently_forwarded).
+    // Used by the UzzOPS bridge: a forwarded voice note is material for the
+    // Hermes (attachment), not a question to the Copiloto.
+    const forwarded = Boolean(
+      webhookMessage.context?.forwarded ||
+        webhookMessage.context?.frequently_forwarded,
+    );
+
     return {
       phone,
       name,
@@ -141,6 +149,7 @@ export const parseMessage = (
       referral,
       reactionEmoji,
       reactionMessageId,
+      ...(forwarded ? { forwarded } : {}),
     };
   } catch (error) {
     const errorMessage =
