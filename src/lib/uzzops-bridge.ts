@@ -27,6 +27,19 @@
  *
  * Escape hatch: a member message starting with "#bot" goes to the sales bot,
  * so the partners can still test it from their own phones.
+ *
+ * Files for the Hermes (07/12/2026, UzzOPS contract R01): a member's image or
+ * document (photo, PDF, zip, .md, .docx) is downloaded from Meta HERE and
+ * uploaded straight to the UzzOPS bucket — never through the UzzOPS function
+ * (Vercel caps a request at 4.5 MB):
+ *   1. POST {UZZOPS_AGENT_URL}/anexo  { from, message_id, nome, mime, tamanho }
+ *      → { type: "upload", anexo_id, upload_url } or a normal reply (text/noop)
+ *        when UzzOPS won't keep it (not a Hermes requester, type, size);
+ *   2. PUT the bytes to upload_url (Supabase signed upload URL);
+ *   3. POST {UZZOPS_AGENT_URL}/anexo/concluir { from, message_id, anexo_id, legenda }
+ *      → normal reply. The caption, if any, is handled there as a message.
+ * Same HMAC on both POSTs. UzzOPS decides who may send files; this side only
+ * carries them.
  */
 
 import { createHmac } from "crypto";
@@ -51,6 +64,8 @@ export const UZZOPS_UNAVAILABLE_TEXT =
   "Não consegui falar com o Copiloto agora. Tenta de novo em instantes.";
 export const UZZOPS_AUDIO_FAILED_TEXT =
   "Não consegui entender o áudio. Tenta de novo ou escreve a mensagem.";
+export const UZZOPS_MEDIA_FAILED_TEXT =
+  "Não consegui guardar o arquivo. Tenta mandar de novo em instantes.";
 
 const LOG_CONTEXT = "uzzops-bridge";
 
@@ -125,7 +140,14 @@ export type UzzopsRouteDecision =
   | { action: "unsupported_media" }
   | { action: "forward_text"; message: string }
   | { action: "forward_button"; buttonId: string }
-  | { action: "forward_audio"; mediaId: string };
+  | { action: "forward_audio"; mediaId: string }
+  | {
+      action: "forward_media";
+      mediaId: string;
+      mimeType: string;
+      filename: string | null;
+      caption: string;
+    };
 
 export interface UzzopsRouteInput {
   clientId: string;
@@ -135,6 +157,10 @@ export interface UzzopsRouteInput {
   interactiveType?: "button_reply" | "list_reply";
   interactiveResponseId?: string;
   mediaId?: string;
+  /** Image/document only: what Meta says the file is. */
+  mimeType?: string;
+  /** Document only (images come without a name). */
+  filename?: string;
   env?: UzzopsBridgeEnv;
 }
 
@@ -156,6 +182,17 @@ export const decideUzzopsRoute = (
 
   if (input.type === "audio" && input.mediaId) {
     return { action: "forward_audio", mediaId: input.mediaId };
+  }
+
+  // Photo or document for the Hermes. UzzOPS decides whether to keep it.
+  if ((input.type === "image" || input.type === "document") && input.mediaId) {
+    return {
+      action: "forward_media",
+      mediaId: input.mediaId,
+      mimeType: (input.mimeType ?? "").trim() || "application/octet-stream",
+      filename: input.filename?.trim() || null,
+      caption: (input.content ?? "").trim(),
+    };
   }
 
   if (input.type === "reaction") return { action: "ignore" };
@@ -238,6 +275,19 @@ const readErrorDetail = async (res: Response): Promise<string | undefined> => {
   return typeof data?.error === "string" ? data.error.slice(0, 80) : undefined;
 };
 
+/** {UZZOPS_AGENT_URL}/anexo, {UZZOPS_AGENT_URL}/anexo/concluir (same base, no new env). */
+export const uzzopsSubUrl = (env: UzzopsBridgeEnv, suffix: string): string =>
+  `${(env.url ?? "").trim().replace(/\/+$/, "")}${suffix}`;
+
+type SignedPostResult =
+  | { outcome: "ok"; status: number; data: unknown }
+  | { outcome: "config_error"; status: number; detail?: string }
+  | {
+      outcome: "unavailable";
+      reason: "timeout" | "network" | "http_error";
+      status?: number;
+    };
+
 export const callUzzops = async (params: {
   payload: UzzopsRequestPayload;
   env: UzzopsBridgeEnv;
@@ -245,9 +295,26 @@ export const callUzzops = async (params: {
   now?: () => number;
   timeoutMs?: number;
 }): Promise<UzzopsCallResult> => {
+  const call = await postSignedJson({ ...params, url: params.env.url ?? "", body: params.payload });
+  if (call.outcome !== "ok") return call;
+  const reply = parseUzzopsReply(call.data);
+  return reply
+    ? { outcome: "reply", reply }
+    : { outcome: "unavailable", reason: "invalid_reply", status: call.status };
+};
+
+/** Signed POST to any UzzOPS agent route (same HMAC contract). Never throws. */
+const postSignedJson = async (params: {
+  url: string;
+  body: unknown;
+  env: UzzopsBridgeEnv;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  timeoutMs?: number;
+}): Promise<SignedPostResult> => {
   const fetchImpl = params.fetchImpl ?? fetch;
   const timestamp = String((params.now ?? Date.now)());
-  const rawBody = JSON.stringify(params.payload);
+  const rawBody = JSON.stringify(params.body);
   // Trim like UzzOPS does: a space or newline pasted into the Vercel value
   // would otherwise make every signature differ (seen on 23/11/2026).
   const signature = signUzzopsRequest(
@@ -263,7 +330,7 @@ export const callUzzops = async (params: {
   );
 
   try {
-    const res = await fetchImpl((params.env.url ?? "").trim(), {
+    const res = await fetchImpl(params.url.trim(), {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -285,10 +352,7 @@ export const callUzzops = async (params: {
       return { outcome: "unavailable", reason: "http_error", status: res.status };
     }
 
-    const reply = parseUzzopsReply(await res.json().catch(() => null));
-    return reply
-      ? { outcome: "reply", reply }
-      : { outcome: "unavailable", reason: "invalid_reply", status: res.status };
+    return { outcome: "ok", status: res.status, data: await res.json().catch(() => null) };
   } catch {
     return {
       outcome: "unavailable",
@@ -353,6 +417,21 @@ const defaultTranscriber: AudioTranscriber = async ({ mediaId, phone, config }) 
   return result.text;
 };
 
+/** Downloads an image/document from Meta with the UzzAI client's own token. */
+export type MediaDownloader = (params: {
+  mediaId: string;
+  config: ClientConfig;
+}) => Promise<Buffer>;
+
+const defaultMediaDownloader: MediaDownloader = async ({ mediaId, config }) => {
+  const { downloadMetaMedia } = await import("@/nodes/downloadMetaMedia");
+  return downloadMetaMedia(mediaId, config.apiKeys.metaAccessToken);
+};
+
+// UzzOPS keeps up to 50 MB per file; bigger ones are refused there with a
+// message, so we still ask (it answers) but never upload past this.
+export const UZZOPS_MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+
 export type UzzopsRouteOutcome =
   | "replied"
   | "noop"
@@ -361,6 +440,7 @@ export type UzzopsRouteOutcome =
   | "config_error"
   | "unavailable"
   | "audio_failed"
+  | "media_failed"
   | "send_failed";
 
 export interface RouteUzzopsResult {
@@ -398,6 +478,7 @@ export const routeMessageToUzzops = async (params: {
   env?: UzzopsBridgeEnv;
   senders?: UzzopsSenders;
   transcribe?: AudioTranscriber;
+  download?: MediaDownloader;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<RouteUzzopsResult> => {
@@ -418,6 +499,21 @@ export const routeMessageToUzzops = async (params: {
   if (decision.action === "unsupported_media") {
     await sendFallback(UZZOPS_UNSUPPORTED_MEDIA_TEXT);
     return { ok: true, outcome: "unsupported_media" };
+  }
+
+  if (decision.action === "forward_media") {
+    return forwardMediaToUzzops({
+      decision,
+      phone,
+      messageId: params.messageId,
+      config,
+      env,
+      senders,
+      sendFallback,
+      download: params.download ?? defaultMediaDownloader,
+      fetchImpl: params.fetchImpl,
+      timeoutMs: params.timeoutMs,
+    });
   }
 
   const transcript =
@@ -477,7 +573,15 @@ export const routeMessageToUzzops = async (params: {
     return { ok: false, outcome: "unavailable", status: call.status };
   }
 
-  const { reply } = call;
+  return deliverReply(call.reply, phone, config, senders);
+};
+
+const deliverReply = async (
+  reply: UzzopsReply,
+  phone: string,
+  config: ClientConfig,
+  senders: UzzopsSenders,
+): Promise<RouteUzzopsResult> => {
   if (reply.type === "noop") return { ok: true, outcome: "noop", replyType: "noop" };
 
   try {
@@ -495,4 +599,106 @@ export const routeMessageToUzzops = async (params: {
     errorSafe("reply not delivered", { replyType: reply.type }, LOG_CONTEXT);
     return { ok: false, outcome: "send_failed", replyType: reply.type };
   }
+};
+
+/**
+ * Image/document → UzzOPS bucket (contract R01, see the header): download
+ * from Meta, ask UzzOPS for a signed upload URL, PUT the bytes there, confirm.
+ * Never throws; no phone, file name or body in the logs.
+ */
+const forwardMediaToUzzops = async (p: {
+  decision: Extract<UzzopsRouteDecision, { action: "forward_media" }>;
+  phone: string;
+  messageId?: string;
+  config: ClientConfig;
+  env: UzzopsBridgeEnv;
+  senders: UzzopsSenders;
+  sendFallback: (text: string) => Promise<void>;
+  download: MediaDownloader;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<RouteUzzopsResult> => {
+  const { decision, phone, config, env, senders, sendFallback } = p;
+  const fetchImpl = p.fetchImpl ?? fetch;
+  const from = digitsOnly(phone);
+  const messageId = p.messageId ?? `sem-id-${Date.now()}`;
+
+  const failed = async (what: string): Promise<RouteUzzopsResult> => {
+    errorSafe(what, undefined, LOG_CONTEXT);
+    await sendFallback(UZZOPS_MEDIA_FAILED_TEXT);
+    return { ok: false, outcome: "media_failed" };
+  };
+  const notReached = async (
+    call: Exclude<SignedPostResult, { outcome: "ok" }>,
+  ): Promise<RouteUzzopsResult> => {
+    if (call.outcome === "config_error") {
+      errorSafe(
+        "UzzOPS refused the file request (integration off, bad signature or bad request)",
+        { status: call.status, detail: call.detail },
+        LOG_CONTEXT,
+      );
+      return { ok: false, outcome: "config_error", status: call.status, detail: call.detail };
+    }
+    errorSafe("UzzOPS unavailable (file)", { reason: call.reason, status: call.status }, LOG_CONTEXT);
+    await sendFallback(UZZOPS_UNAVAILABLE_TEXT);
+    return { ok: false, outcome: "unavailable", status: call.status };
+  };
+
+  let bytes: Buffer;
+  try {
+    bytes = await p.download({ mediaId: decision.mediaId, config });
+  } catch {
+    return failed("media download failed");
+  }
+
+  // 1. Ask where to put it (UzzOPS may answer with a refusal message instead).
+  const ask = await postSignedJson({
+    url: uzzopsSubUrl(env, "/anexo"),
+    body: { from, message_id: messageId, nome: decision.filename, mime: decision.mimeType, tamanho: bytes.length },
+    env,
+    fetchImpl,
+    timeoutMs: p.timeoutMs,
+  });
+  if (ask.outcome !== "ok") return notReached(ask);
+
+  const upload = ask.data as { type?: unknown; anexo_id?: unknown; upload_url?: unknown } | null;
+  if (upload?.type !== "upload") {
+    const reply = parseUzzopsReply(ask.data);
+    if (!reply) return notReached({ outcome: "unavailable", reason: "http_error", status: ask.status });
+    return deliverReply(reply, phone, config, senders);
+  }
+  if (
+    typeof upload.anexo_id !== "string" ||
+    typeof upload.upload_url !== "string" ||
+    !upload.upload_url.startsWith("https://") ||
+    bytes.length > UZZOPS_MAX_MEDIA_BYTES
+  ) {
+    return failed("invalid upload answer from UzzOPS");
+  }
+
+  // 2. Bytes straight to the bucket (signed URL).
+  try {
+    const put = await fetchImpl(upload.upload_url, {
+      method: "PUT",
+      headers: { "content-type": decision.mimeType },
+      body: new Uint8Array(bytes),
+      signal: AbortSignal.timeout(p.timeoutMs ?? UZZOPS_TIMEOUT_MS),
+    });
+    if (!put.ok) return failed(`media upload refused (${put.status})`);
+  } catch {
+    return failed("media upload failed");
+  }
+
+  // 3. Confirm; the caption (if any) is answered there as a normal message.
+  const done = await postSignedJson({
+    url: uzzopsSubUrl(env, "/anexo/concluir"),
+    body: { from, message_id: messageId, anexo_id: upload.anexo_id, legenda: decision.caption || null },
+    env,
+    fetchImpl,
+    timeoutMs: p.timeoutMs,
+  });
+  if (done.outcome !== "ok") return notReached(done);
+  const reply = parseUzzopsReply(done.data);
+  if (!reply) return notReached({ outcome: "unavailable", reason: "http_error", status: done.status });
+  return deliverReply(reply, phone, config, senders);
 };

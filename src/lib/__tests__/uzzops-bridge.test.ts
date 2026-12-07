@@ -9,6 +9,7 @@ import {
   routeMessageToUzzops,
   signUzzopsRequest,
   UZZOPS_AUDIO_FAILED_TEXT,
+  UZZOPS_MEDIA_FAILED_TEXT,
   UZZOPS_UNAVAILABLE_TEXT,
   UZZOPS_UNSUPPORTED_MEDIA_TEXT,
   type UzzopsBridgeEnv,
@@ -129,9 +130,23 @@ describe("decideUzzopsRoute", () => {
     });
   });
 
-  it("answers images/documents with the unsupported notice and ignores reactions", () => {
-    expect(decideUzzopsRoute({ ...base, type: "image", mediaId: "m" }).action).toBe("unsupported_media");
-    expect(decideUzzopsRoute({ ...base, type: "document", mediaId: "m" }).action).toBe("unsupported_media");
+  it("forwards photos and documents (for the Hermes), with type, name and caption", () => {
+    expect(decideUzzopsRoute({ ...base, type: "image", mediaId: "m1", mimeType: "image/jpeg", content: " Hermes, executa #pr " })).toEqual({
+      action: "forward_media",
+      mediaId: "m1",
+      mimeType: "image/jpeg",
+      filename: null,
+      caption: "Hermes, executa #pr",
+    });
+    expect(
+      decideUzzopsRoute({ ...base, type: "document", mediaId: "m2", mimeType: "application/pdf", filename: "Ajustes Otávio.pdf" }),
+    ).toMatchObject({ action: "forward_media", filename: "Ajustes Otávio.pdf", caption: "" });
+  });
+
+  it("answers video/sticker with the unsupported notice and ignores reactions", () => {
+    expect(decideUzzopsRoute({ ...base, type: "video", mediaId: "m" }).action).toBe("unsupported_media");
+    expect(decideUzzopsRoute({ ...base, type: "sticker", mediaId: "m" }).action).toBe("unsupported_media");
+    expect(decideUzzopsRoute({ ...base, type: "image" }).action).toBe("unsupported_media"); // no media id
     expect(decideUzzopsRoute({ ...base, type: "reaction" }).action).toBe("ignore");
   });
 });
@@ -322,6 +337,84 @@ describe("routeMessageToUzzops", () => {
     await expect(run()).resolves.toEqual({ ok: true, outcome: "unsupported_media" });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, UZZOPS_UNSUPPORTED_MEDIA_TEXT, config);
+  });
+
+  describe("files for the Hermes (contract R01)", () => {
+    const media = {
+      action: "forward_media" as const,
+      mediaId: "media-9",
+      mimeType: "application/pdf",
+      filename: "Ajustes.pdf",
+      caption: "Hermes, executa o A-030 #pr",
+    };
+    const bytes = Buffer.from("%PDF-1.4 teste");
+
+    it("asks for a signed URL, PUTs the bytes there, confirms and delivers the reply", async () => {
+      const calls: Array<{ url: string; init: RequestInit }> = [];
+      const fetchImpl = jest.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url, init });
+        if (url.endsWith("/anexo")) {
+          return jsonResponse({ type: "upload", anexo_id: "9b2f2a4e-0000-4000-8000-000000000001", upload_url: "https://x.supabase.co/storage/v1/object/upload/sign/hermes-anexos/a?token=t" });
+        }
+        if (url.includes("supabase.co")) return new Response(null, { status: 200 });
+        return jsonResponse({ type: "text", text: "📎 Recebi *Ajustes.pdf*." });
+      });
+      const download = jest.fn(async () => bytes);
+      const { senders, run } = route({ fetchImpl: fetchImpl as unknown as typeof fetch, download, decision: media });
+      await expect(run()).resolves.toEqual({ ok: true, outcome: "replied", replyType: "text" });
+      expect(download).toHaveBeenCalledWith({ mediaId: "media-9", config });
+      expect(calls.map((c) => c.url)).toEqual([
+        "https://uzzops.example.test/api/agent/whatsapp/anexo",
+        "https://x.supabase.co/storage/v1/object/upload/sign/hermes-anexos/a?token=t",
+        "https://uzzops.example.test/api/agent/whatsapp/anexo/concluir",
+      ]);
+      expect(JSON.parse(calls[0].init.body as string)).toEqual({
+        from: MEMBER_WA_ID,
+        message_id: "wamid.IN",
+        nome: "Ajustes.pdf",
+        mime: "application/pdf",
+        tamanho: bytes.length,
+      });
+      expect(calls[0].init.headers).toMatchObject({ "x-uzzapp-signature": expect.any(String) });
+      expect(calls[1].init).toMatchObject({ method: "PUT", headers: { "content-type": "application/pdf" } });
+      expect(Buffer.from(calls[1].init.body as Uint8Array).equals(bytes)).toBe(true);
+      expect(JSON.parse(calls[2].init.body as string)).toEqual({
+        from: MEMBER_WA_ID,
+        message_id: "wamid.IN",
+        anexo_id: "9b2f2a4e-0000-4000-8000-000000000001",
+        legenda: "Hermes, executa o A-030 #pr",
+      });
+      expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, "📎 Recebi *Ajustes.pdf*.", config);
+    });
+
+    it("UzzOPS refuses (not a Hermes requester): delivers its message, uploads nothing", async () => {
+      const fetchImpl = jest.fn(async () => jsonResponse({ type: "text", text: "Por enquanto o Copiloto entende texto e áudio." }));
+      const { senders, run } = route({ fetchImpl, download: jest.fn(async () => bytes), decision: media });
+      await expect(run()).resolves.toMatchObject({ ok: true, outcome: "replied" });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, "Por enquanto o Copiloto entende texto e áudio.", config);
+    });
+
+    it("download or upload failure tells the member, without confirming", async () => {
+      const semDownload = route({
+        fetchImpl: jest.fn() as unknown as typeof fetch,
+        download: jest.fn(async () => {
+          throw new Error("meta down");
+        }),
+        decision: media,
+      });
+      await expect(semDownload.run()).resolves.toEqual({ ok: false, outcome: "media_failed" });
+      expect(semDownload.senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, UZZOPS_MEDIA_FAILED_TEXT, config);
+
+      const fetchImpl = jest.fn(async (url: string) =>
+        url.endsWith("/anexo")
+          ? jsonResponse({ type: "upload", anexo_id: "a", upload_url: "https://x.supabase.co/up" })
+          : new Response(null, { status: 403 }),
+      );
+      const semUpload = route({ fetchImpl: fetchImpl as unknown as typeof fetch, download: jest.fn(async () => bytes), decision: media });
+      await expect(semUpload.run()).resolves.toEqual({ ok: false, outcome: "media_failed" });
+      expect(fetchImpl).toHaveBeenCalledTimes(2); // never reached /concluir
+    });
   });
 
   it("stays silent on configuration errors (adjustment 2)", async () => {
