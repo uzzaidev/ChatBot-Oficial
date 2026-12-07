@@ -10,6 +10,10 @@ import {
   signUzzopsRequest,
   UZZOPS_AUDIO_FAILED_TEXT,
   UZZOPS_MEDIA_FAILED_TEXT,
+  UZZOPS_AUDIO_TOO_BIG_TEXT,
+  UZZOPS_MAX_AUDIO_BYTES,
+  audioNames,
+  transcriptMarkdown,
   UZZOPS_UNAVAILABLE_TEXT,
   UZZOPS_UNSUPPORTED_MEDIA_TEXT,
   type UzzopsBridgeEnv,
@@ -468,5 +472,116 @@ describe("routeMessageToUzzops", () => {
       warn.mockRestore();
       error.mockRestore();
     }
+  });
+});
+
+describe("audio for the Hermes (forwarded voice notes and audio files)", () => {
+  const base = { clientId: UZZAI_CLIENT, phone: MEMBER_WA_ID, env };
+
+  it("own voice note stays a Copiloto message; forwarded one and audio documents become transcripts", () => {
+    expect(decideUzzopsRoute({ ...base, type: "audio", mediaId: "a1", mimeType: "audio/ogg; codecs=opus" })).toEqual({
+      action: "forward_audio",
+      mediaId: "a1",
+    });
+    expect(decideUzzopsRoute({ ...base, type: "audio", mediaId: "a2", mimeType: "audio/ogg; codecs=opus", forwarded: true })).toEqual({
+      action: "forward_media",
+      mediaId: "a2",
+      mimeType: "audio/ogg; codecs=opus",
+      filename: null,
+      caption: "",
+      transcribe: true,
+    });
+    expect(
+      decideUzzopsRoute({ ...base, type: "document", mediaId: "a3", mimeType: "audio/mpeg", filename: "Otavio ajustes.mp3" }),
+    ).toMatchObject({ action: "forward_media", transcribe: true, filename: "Otavio ajustes.mp3" });
+    expect(decideUzzopsRoute({ ...base, type: "document", mediaId: "d1", mimeType: "application/pdf" })).not.toHaveProperty("transcribe");
+  });
+
+  it("names: Whisper gets the real extension; the Hermes gets a .md", () => {
+    const quando = new Date("2026-12-07T21:35:10Z"); // 18:35:10 em São Paulo
+    expect(audioNames("audio/ogg; codecs=opus", null, quando)).toEqual({ whisperName: "audio.ogg", mdName: "transcricao-audio-183510.md" });
+    expect(audioNames("audio/mpeg", "Otavio ajustes.mp3")).toEqual({ whisperName: "Otavio ajustes.mp3", mdName: "Otavio ajustes-transcricao.md" });
+    expect(audioNames("audio/mp4", "nota")).toEqual({ whisperName: "nota.m4a", mdName: "nota-transcricao.md" });
+    expect(transcriptMarkdown({ text: " trocar o título ", filename: null })).toMatch(/Transcrição de áudio \(automática\)[\s\S]*Whisper[\s\S]*trocar o título\n$/);
+  });
+
+  const audio = {
+    action: "forward_media" as const,
+    mediaId: "a2",
+    mimeType: "audio/ogg; codecs=opus",
+    filename: null,
+    caption: "",
+    transcribe: true,
+  };
+
+  const route = (overrides: Partial<Parameters<typeof routeMessageToUzzops>[0]>) => {
+    const senders = makeSenders();
+    return {
+      senders,
+      run: () =>
+        routeMessageToUzzops({
+          decision: audio,
+          phone: MEMBER_WA_ID,
+          messageId: "wamid.AUDIO",
+          config,
+          env,
+          senders,
+          ...overrides,
+        }),
+    };
+  };
+
+  it("transcribes the forwarded voice note and uploads the transcript as .md", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = jest.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith("/anexo")) return jsonResponse({ type: "upload", anexo_id: "id-1", upload_url: "https://x.supabase.co/up" });
+      if (url.includes("supabase.co")) return new Response(null, { status: 200 });
+      return jsonResponse({ type: "text", text: "📎 Recebi *transcricao-audio.md*." });
+    });
+    const transcribeFile = jest.fn(async () => "Otávio pediu para trocar o título da home");
+    const { senders, run } = route({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      download: jest.fn(async () => Buffer.from("OggS fake audio")),
+      transcribeFile,
+    });
+    await expect(run()).resolves.toMatchObject({ ok: true, outcome: "replied" });
+    expect(transcribeFile).toHaveBeenCalledWith(expect.objectContaining({ mimeType: "audio/ogg; codecs=opus", filename: "audio.ogg" }));
+    const pedido = JSON.parse(calls[0].init.body as string);
+    expect(pedido).toMatchObject({ mime: "text/markdown" });
+    expect(pedido.nome).toMatch(/^transcricao-audio-\d{6}\.md$/);
+    const enviado = Buffer.from(calls[1].init.body as Uint8Array).toString("utf8");
+    expect(pedido.tamanho).toBe(Buffer.byteLength(enviado, "utf8"));
+    expect(enviado).toContain("Otávio pediu para trocar o título da home");
+    expect(calls[1].init).toMatchObject({ headers: { "content-type": "text/markdown" } });
+    expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, "📎 Recebi *transcricao-audio.md*.", config);
+  });
+
+  it("audio over 25 MB: tells the member, transcribes and uploads nothing", async () => {
+    const fetchImpl = jest.fn();
+    const transcribeFile = jest.fn();
+    const { senders, run } = route({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      download: jest.fn(async () => Buffer.alloc(UZZOPS_MAX_AUDIO_BYTES + 1)),
+      transcribeFile,
+    });
+    await expect(run()).resolves.toEqual({ ok: false, outcome: "media_failed" });
+    expect(transcribeFile).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, UZZOPS_AUDIO_TOO_BIG_TEXT, config);
+  });
+
+  it("transcription failure: tells the member, uploads nothing", async () => {
+    const fetchImpl = jest.fn();
+    const { senders, run } = route({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      download: jest.fn(async () => Buffer.from("x")),
+      transcribeFile: jest.fn(async () => {
+        throw new Error("whisper down");
+      }),
+    });
+    await expect(run()).resolves.toEqual({ ok: false, outcome: "audio_failed" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(senders.sendText).toHaveBeenCalledWith(MEMBER_WA_ID, UZZOPS_AUDIO_FAILED_TEXT, config);
   });
 });

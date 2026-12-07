@@ -407,6 +407,8 @@ export interface ParsedMessage {
   // 😊 Reaction fields (WhatsApp reactions)
   reactionEmoji?: string;
   reactionMessageId?: string; // wamid of the message being reacted to
+  // ↪️ Forwarded by the sender (Meta context.forwarded / frequently_forwarded)
+  forwarded?: boolean;
 }
 
 export interface MediaMetadata {

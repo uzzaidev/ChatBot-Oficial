@@ -16,7 +16,9 @@ partner → UzzAI number → webhook → parse → 2.1 financeiro → 2.2 UzzOPS
 |---|---|
 | text | forwarded to UzzOPS |
 | button tap | forwarded as `button_id` |
-| audio | transcribed here (Whisper, client key) → `kind: "audio_transcript"` |
+| audio (own voice note) | transcribed here (Whisper, client key) → `kind: "audio_transcript"` (a message to the Copiloto) |
+| audio **forwarded** (Meta `context.forwarded`) | transcribed here → uploaded as a `.md` attachment for the Hermes (`transcricao-audio-HHMMSS.md`), same file flow as below (07/12/2026) |
+| audio file sent as a document (mp3, m4a, ogg, wav…) | transcribed with its real format → `<name>-transcricao.md` attachment. Over 25 MB (Whisper limit): "Esse áudio tem mais de 25 MB…" |
 | image / document | file for the Hermes (07/12/2026): downloaded from Meta here, uploaded straight to the UzzOPS bucket (see below). UzzOPS answers "Por enquanto o Copiloto entende texto e áudio." to anyone not on its Hermes requester list |
 | video / sticker | "Por enquanto o Copiloto entende texto e áudio." |
 | reaction | ignored |

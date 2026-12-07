@@ -38,6 +38,9 @@ export const transcribeAudio = async (
   clientId?: string,
   phone?: string,
   conversationId?: string, // ✨ FASE 7: Added for unified tracking
+  // Audio FILES (mp3, m4a, wav...) need their real name/type: Whisper reads the
+  // format from it. Default = WhatsApp voice note (ogg/opus), as before.
+  file?: { name: string; type: string },
 ): Promise<{
   text: string;
   usage: {
@@ -95,9 +98,10 @@ export const transcribeAudio = async (
     const client = new OpenAI({ apiKey: resolvedApiKey });
 
     const uint8Array = new Uint8Array(audioBuffer);
-    const blob = new Blob([uint8Array], { type: "audio/ogg" });
-    const transcriptionFile = new File([blob], "audio.ogg", {
-      type: "audio/ogg",
+    const fileType = file?.type || "audio/ogg";
+    const blob = new Blob([uint8Array], { type: fileType });
+    const transcriptionFile = new File([blob], file?.name || "audio.ogg", {
+      type: fileType,
     });
 
     const transcription = await client.audio.transcriptions.create({
