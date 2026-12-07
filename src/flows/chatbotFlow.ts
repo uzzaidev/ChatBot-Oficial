@@ -394,6 +394,8 @@ export const processChatbotMessage = async (
       interactiveType: parsedMessage.interactiveType,
       interactiveResponseId: parsedMessage.interactiveResponseId,
       mediaId: parsedMessage.metadata?.id,
+      mimeType: parsedMessage.metadata?.mimeType,
+      filename: parsedMessage.metadata?.filename,
     });
 
     if (

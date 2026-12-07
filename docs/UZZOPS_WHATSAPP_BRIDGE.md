@@ -17,7 +17,8 @@ partner → UzzAI number → webhook → parse → 2.1 financeiro → 2.2 UzzOPS
 | text | forwarded to UzzOPS |
 | button tap | forwarded as `button_id` |
 | audio | transcribed here (Whisper, client key) → `kind: "audio_transcript"` |
-| image / document | "Por enquanto o Copiloto entende texto e áudio." |
+| image / document | file for the Hermes (07/12/2026): downloaded from Meta here, uploaded straight to the UzzOPS bucket (see below). UzzOPS answers "Por enquanto o Copiloto entende texto e áudio." to anyone not on its Hermes requester list |
+| video / sticker | "Por enquanto o Copiloto entende texto e áudio." |
 | reaction | ignored |
 | `#bot ...` | goes to the sales bot (lets partners test it from their own phones) |
 
@@ -38,6 +39,12 @@ All four are required. If any is empty, the bridge is off and the flow is unchan
 - After changing a variable, **redeploy**. A commit with no file changes is skipped by `vercel.json` `ignoreCommand`.
 
 **Signature:** hex HMAC-SHA256 of `${x-uzzapp-ts}.${rawBody}`, with `ts` in ms and a 5 min window. Both sides trim the secret.
+
+**Files (contract R01, 07/12/2026):** same base URL and HMAC, no new variable.
+1. `POST {UZZOPS_AGENT_URL}/anexo` `{ from, message_id, nome, mime, tamanho }` → `{ type: "upload", anexo_id, upload_url }` or a normal reply (refusal).
+2. `PUT` the bytes to `upload_url` (Supabase signed upload URL; never through the UzzOPS function, which caps at 4.5 MB).
+3. `POST {UZZOPS_AGENT_URL}/anexo/concluir` `{ from, message_id, anexo_id, legenda }` → normal reply. The caption is answered there as a message ("Hermes, executa ... #pr" with the file attached).
+Download or upload failure: the partner gets "Não consegui guardar o arquivo…" (`uzzops_media_failed`).
 
 **Errors:**
 - 400/401/404 from UzzOPS are configuration errors: nothing is sent to the partner and the reason is logged.
