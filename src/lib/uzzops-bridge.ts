@@ -58,8 +58,11 @@ export const UZZOPS_TIMEOUT_MS = 58_000;
 // boundary, so "#botão" would escape too.
 const SALES_BOT_ESCAPE = /^#bot(?=\s|$)/i;
 
+// 10/12/2026: also what a file FORWARDED from another chat (e.g. an agent's
+// chat) gets: Meta may deliver it as a type we can't open ("unsupported"),
+// so this says how to resend it as a plain document.
 export const UZZOPS_UNSUPPORTED_MEDIA_TEXT =
-  "Por enquanto o Copiloto entende texto e áudio.";
+  "Não consegui abrir isso. Se é um arquivo encaminhado de outra conversa, baixe e mande de novo como documento (📎 → Documento). Eu entendo texto, áudio, foto e arquivos como PDF, Word, planilha, zip e .md.";
 export const UZZOPS_UNAVAILABLE_TEXT =
   "Não consegui falar com o Copiloto agora. Tenta de novo em instantes.";
 export const UZZOPS_AUDIO_FAILED_TEXT =
