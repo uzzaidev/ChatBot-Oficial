@@ -153,6 +153,14 @@ describe("decideUzzopsRoute", () => {
     expect(decideUzzopsRoute({ ...base, type: "image" }).action).toBe("unsupported_media"); // no media id
     expect(decideUzzopsRoute({ ...base, type: "reaction" }).action).toBe("ignore");
   });
+
+  it("a file Meta can't type (forwarded from another chat) gets the resend-as-document tip (10/12/2026)", () => {
+    // Meta sends type "unsupported" for messages it can't deliver as a known type.
+    const unknownType = "unsupported" as unknown as Parameters<typeof decideUzzopsRoute>[0]["type"];
+    expect(decideUzzopsRoute({ ...base, type: unknownType }).action).toBe("unsupported_media");
+    expect(UZZOPS_UNSUPPORTED_MEDIA_TEXT).toContain("como documento");
+    expect(UZZOPS_UNSUPPORTED_MEDIA_TEXT).not.toContain("Por enquanto o Copiloto entende texto e áudio");
+  });
 });
 
 describe("signed request (callUzzops)", () => {
